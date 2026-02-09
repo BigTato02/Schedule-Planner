@@ -4,7 +4,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using System.IO;
 
 namespace Logica
 {
@@ -23,13 +22,8 @@ namespace Logica
 
         private HashSet<string> _ocupacionDocente;
         private HashSet<string> _ocupacionSeccion;
-        private Dictionary<string, int> _cargaDiariaDocente;
-        private Dictionary<string, int> _cargaDiariaSeccion;
-        private Dictionary<string, int> _cargaDiariaMateria;
-        private Dictionary<int, int> _limitesDiariosEstrategicos;
+        private HashSet<string> _claseDiariaAsignacion;
         private Dictionary<int, int> _mapaSiguientes;
-
-        private const int MAX_BLOQUES_DIARIOS_MATERIA = 2;
 
         private Dictionary<int, List<DisponibilidadDocente>> _disponibilidadCache;
 
@@ -103,10 +97,7 @@ namespace Logica
 
                 _ocupacionDocente = new HashSet<string>();
                 _ocupacionSeccion = new HashSet<string>();
-                _cargaDiariaDocente = new Dictionary<string, int>();
-                _cargaDiariaSeccion = new Dictionary<string, int>();
-                _cargaDiariaMateria = new Dictionary<string, int>();
-                _limitesDiariosEstrategicos = new Dictionary<int, int>();
+                _claseDiariaAsignacion = new HashSet<string>();
 
                 List<Horarios> horarioFinal = new List<Horarios>();
                 List<string> erroresGeneracion = new List<string>();
@@ -136,15 +127,6 @@ namespace Logica
                     int horasRequeridasOriginales = asignacion.HorasSemanales > 0 ? asignacion.HorasSemanales : 4;
 
                     List<int> bloquesRequeridos = GetPatronDistribucion(asignacion);
-
-                    int limiteEstrategico = bloquesRequeridos.Count > 0 ? bloquesRequeridos.Max() : 4;
-                    _limitesDiariosEstrategicos[asignacion.IdAsignacion] = limiteEstrategico;
-
-                    if (asignacion.NombreAsignatura.ToUpper().Trim().Contains("GERENCIA"))
-                    {
-                        _limitesDiariosEstrategicos[asignacion.IdAsignacion] = 4;
-                    }
-
 
                     if (!ignorarDocentes && infoDocente != null && _disponibilidadCache.ContainsKey(infoDocente.Cedula))
                     {
@@ -246,6 +228,147 @@ namespace Logica
             return resultado;
         }
 
+        public async Task<Errores> GenerarHorariosAutomaticosTodos(bool ignorarDocentes = false)
+        {
+            Errores resultado = new Errores();
+            try
+            {
+                _todosLosPeriodos = await _dPeriodos.ReadPeriodos();
+                _todosLosPeriodos = _todosLosPeriodos.OrderBy(x => x.DiaSemana).ThenBy(x => x.HoraInicio).ToList();
+                PrecalcularAdyacencia();
+
+                _todasRestricciones = await _dRestricciones.ReadRestricciones();
+                var asignacionesTodas = await _dAsignaturas.ReadAsignaciones();
+                _todosLosDocentes = await _dDocentes.ReadDocentes();
+
+                if (asignacionesTodas == null || asignacionesTodas.Count == 0)
+                    throw new Exception("No se encontraron asignaciones para generar horarios.");
+
+                if (!ignorarDocentes)
+                {
+                    await CargarDisponibilidadMasiva(_todosLosDocentes);
+                }
+
+                if (_todosLosPeriodos.Count == 0)
+                    throw new Exception("Faltan datos base (Periodos) para generar.");
+
+                await _dHorarios.EliminarTodosLosHorarios();
+
+                _ocupacionDocente = new HashSet<string>();
+                _ocupacionSeccion = new HashSet<string>();
+                _claseDiariaAsignacion = new HashSet<string>();
+
+                List<Horarios> horarioFinal = new List<Horarios>();
+                List<string> erroresGeneracion = new List<string>();
+
+                var colaOrdenada = asignacionesTodas
+                    .OrderByDescending(a => a.HorasSemanales)
+                    .ThenBy(a => a.Semestre)
+                    .ThenBy(a => a.Seccion)
+                    .ToList();
+
+                Random rnd = new Random();
+
+                foreach (var asignacion in colaOrdenada)
+                {
+                    var infoDocente = _todosLosDocentes.FirstOrDefault(d => d.Cedula == asignacion.CedulaAsignada);
+
+                    int horasRequeridasOriginales = asignacion.HorasSemanales > 0 ? asignacion.HorasSemanales : 4;
+
+                    List<int> bloquesRequeridos = GetPatronDistribucion(asignacion);
+
+                    if (!ignorarDocentes && infoDocente != null && _disponibilidadCache.ContainsKey(infoDocente.Cedula))
+                    {
+                        int bloquesDocente = _disponibilidadCache[infoDocente.Cedula].Count;
+                        if (bloquesDocente < horasRequeridasOriginales)
+                        {
+                            erroresGeneracion.Insert(0, $"[CRITICO] {asignacion.NombreAsignatura}: Docente solo tiene {bloquesDocente}h disponibles, requiere {horasRequeridasOriginales}h. (Faltan {horasRequeridasOriginales - bloquesDocente}h)");
+                        }
+                    }
+
+                    var periodosCandidatos = _todosLosPeriodos.ToList();
+
+                    if (!ignorarDocentes && infoDocente != null && _disponibilidadCache.ContainsKey(infoDocente.Cedula))
+                    {
+                        var disp = _disponibilidadCache[infoDocente.Cedula];
+
+                        periodosCandidatos = periodosCandidatos.Where(p =>
+                            disp.Any(d => NormalizarDia(d.DiaSemana) == NormalizarDia(p.DiaSemana) &&
+                                          p.HoraInicio >= d.HoraInicio &&
+                                          p.HoraFin <= d.HoraFin)
+                        ).ToList();
+                    }
+
+                    if (periodosCandidatos.Count == 0)
+                    {
+                        erroresGeneracion.Add($"[FALLO] {asignacion.NombreAsignatura}: No hay periodos candidatos (¿Docente sin disponibilidad válida?)");
+                        continue;
+                    }
+
+                    foreach (var tamanoBloque in bloquesRequeridos)
+                    {
+                        var candidatos = periodosCandidatos.OrderBy(x => rnd.Next()).ToList();
+
+                        var mejorSlot = EncontrarMejorBloque(asignacion, infoDocente, candidatos, tamanoBloque, ignorarDocentes);
+
+                        if (mejorSlot != null)
+                        {
+                            int idActual = mejorSlot.IdPeriodo;
+                            for (int i = 0; i < tamanoBloque; i++)
+                            {
+                                var periodoObj = _todosLosPeriodos.First(p => p.IdPeriodo == idActual);
+                                MarcarOcupado(asignacion, periodoObj, ignorarDocentes);
+                                horarioFinal.Add(new Horarios
+                                {
+                                    IdAsignacion = asignacion.IdAsignacion,
+                                    IdPeriodo = periodoObj.IdPeriodo
+                                });
+
+                                if (_mapaSiguientes.ContainsKey(idActual)) idActual = _mapaSiguientes[idActual];
+                            }
+                        }
+                        else
+                        {
+                            erroresGeneracion.Add($"Asig: {asignacion.NombreAsignatura} ({asignacion.SeccionCompleta}) (Faltó un bloque de {tamanoBloque} horas)");
+                        }
+                    }
+
+                    int horasAsignadas = horarioFinal.Count(h => h.IdAsignacion == asignacion.IdAsignacion);
+
+                    if (horasAsignadas < horasRequeridasOriginales)
+                    {
+                        bool yaReportado = erroresGeneracion.Any(e => e.Contains(asignacion.NombreAsignatura) && (e.Contains("CRITICO") || e.Contains("INCOMPLETO")));
+                        if (!yaReportado)
+                        {
+                            erroresGeneracion.Add($"Asig: {asignacion.NombreAsignatura} ({asignacion.SeccionCompleta}) (INCOMPLETO: Asignadas {horasAsignadas}h de {horasRequeridasOriginales}h)");
+                        }
+                    }
+                }
+
+                if (horarioFinal.Count > 0)
+                {
+                    await _dHorarios.InsertarHorariosMasivos(horarioFinal);
+
+                    resultado.EstadoError = true;
+                    if (erroresGeneracion.Count == 0)
+                        resultado.Mensaje = "Horarios generados con éxito.";
+                    else
+                        resultado.Mensaje = "Generación parcial. Conflictos:\n" + string.Join("\n", erroresGeneracion.Take(8));
+                }
+                else
+                {
+                    resultado.EstadoError = false;
+                    resultado.Mensaje = "No se pudieron generar horarios.";
+                }
+            }
+            catch (Exception ex)
+            {
+                resultado.EstadoError = false;
+                resultado.Mensaje = "Error crítico: " + ex.Message;
+            }
+            return resultado;
+        }
+
         private Periodos EncontrarMejorSlot(Asignaciones asig, Docentes doc, List<Periodos> candidatos, bool ignorarDocentes)
         {
             foreach (var p in candidatos)
@@ -268,6 +391,12 @@ namespace Logica
             string keySeccion = $"{asig.Semestre}-{asig.Seccion}-{per.IdPeriodo}";
             if (_ocupacionSeccion.Contains(keySeccion)) return false;
 
+            if (_claseDiariaAsignacion != null)
+            {
+                string keyClase = $"{asig.IdAsignacion}-{NormalizarDia(per.DiaSemana)}";
+                if (_claseDiariaAsignacion.Contains(keyClase)) return false;
+            }
+
             if (!ignorarDocentes && doc != null)
             {
                 if (!_disponibilidadCache.ContainsKey(doc.Cedula)) return false;
@@ -282,20 +411,6 @@ namespace Logica
                 if (!encaja) return false;
             }
 
-            int limiteDiario = 4;
-            if (_limitesDiariosEstrategicos != null && _limitesDiariosEstrategicos.ContainsKey(asig.IdAsignacion))
-            {
-                limiteDiario = _limitesDiariosEstrategicos[asig.IdAsignacion];
-            }
-            else
-            {
-                limiteDiario = (asig.HorasSemanales >= 6) ? 4 : asig.HorasSemanales;
-            }
-
-            string keyMateria = $"{asig.IdAsignacion}-{per.DiaSemana.ToUpper()}";
-            if (_cargaDiariaMateria.TryGetValue(keyMateria, out int cargaMat) && cargaMat >= limiteDiario)
-                return false;
-
             return true;
         }
 
@@ -307,9 +422,8 @@ namespace Logica
             }
             _ocupacionSeccion.Add($"{asig.Semestre}-{asig.Seccion}-{per.IdPeriodo}");
 
-            string keyMateria = $"{asig.IdAsignacion}-{per.DiaSemana.ToUpper()}";
-            if (!_cargaDiariaMateria.ContainsKey(keyMateria)) _cargaDiariaMateria[keyMateria] = 0;
-            _cargaDiariaMateria[keyMateria]++;
+            string keyClase = $"{asig.IdAsignacion}-{NormalizarDia(per.DiaSemana)}";
+            _claseDiariaAsignacion.Add(keyClase);
         }
 
         private void PrecalcularAdyacencia()

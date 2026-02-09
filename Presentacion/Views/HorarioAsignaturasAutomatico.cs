@@ -73,21 +73,13 @@ namespace Presentacion.Views
 
         private async void BtnGenerar_Click(object sender, EventArgs e)
         {
-            if (CmbSemestre.SelectedItem == null || CmbSeccion.SelectedItem == null)
-            {
-                MessageBox.Show("Debe seleccionar Semestre y Sección para generar el horario.", "Faltan Datos", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
-            int semestre = int.Parse(CmbSemestre.SelectedItem.ToString());
-            string seccion = CmbSeccion.SelectedItem.ToString();
-
             bool respetarDocentes = ChkRespetarDocentes.Checked;
             bool ignorarDocentes = !respetarDocentes;
 
             string modoMsg = respetarDocentes ? "MODO DOCENTES (Se respetan restricciones)" : "MODO ASIGNATURAS (Propuesta rápida)";
-            string confirmMsg = $"¿Está seguro de generar el horario para SEMESTRE {semestre} - SECCIÓN {seccion}?\n\n" +
-                                $"Se borrarán solo los horarios previos de esta sección.\n\n{modoMsg}";
+            string confirmMsg = "¿Está seguro de generar TODOS los horarios?\n\n" +
+                                "Se borrarán los horarios previos de todas las secciones.\n\n" +
+                                $"{modoMsg}";
 
             var confirm = MessageBox.Show(confirmMsg, "Confirmar Generación", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
 
@@ -105,7 +97,7 @@ namespace Presentacion.Views
                     return;
                 }
 
-                var resultado = await _generador.GenerarHorarioAutomatico(semestre, seccion, ignorarDocentes);
+                var resultado = await _generador.GenerarHorariosAutomaticosTodos(ignorarDocentes);
 
                 if (resultado.EstadoError)
                 {
